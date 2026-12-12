@@ -1,0 +1,48 @@
+name: Backend
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: backend/go.sum
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+        env:
+          TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
+      - run: docker build -t linkedinese:ci .
+      - name: Smoke test the container
+        env:
+          UPSTASH_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
+        run: |
+          docker run -d --name linkedinese-ci --network host \
+            -e UPSTASH_REDIS_URL -e GROQ_API_KEY=ci-placeholder -e PORT=18080 linkedinese:ci
+          trap 'docker rm -f linkedinese-ci >/dev/null' EXIT
+          curl --fail --silent --show-error --retry 5 --retry-connrefused http://127.0.0.1:18080/health
+          curl --fail --silent --show-error http://127.0.0.1:18080/ready
+          status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            -H 'Content-Type: application/json' -d '{"text":"sample","mode":"invalid"}' \
+            http://127.0.0.1:18080/translate)
+          test "$status" = 400

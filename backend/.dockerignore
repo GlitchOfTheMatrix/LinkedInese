@@ -1,0 +1,6 @@
+.env
+.env.*
+bin/
+coverage.out
+*_test.go
+**/*_test.go

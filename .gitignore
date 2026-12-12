@@ -23,8 +23,8 @@ dist-ssr
 *.sln
 *.sw?
 .env
+.env.*
+!.env.example
 bin/
 coverage.out
 vendor/
-DockerFile
-frontend
