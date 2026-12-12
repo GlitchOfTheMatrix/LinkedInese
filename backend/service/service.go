@@ -4,13 +4,42 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
-
-	"backend/config"
 )
+
+const (
+	groqURL          = "https://api.groq.com/openai/v1/chat/completions"
+	maxResponseBytes = 128 << 10
+	maxOutputTokens  = 768
+)
+
+var ErrUnavailable = errors.New("Groq is temporarily unavailable")
+
+type Client struct {
+	apiKey   string
+	model    string
+	endpoint string
+	http     *http.Client
+}
+
+func NewClient(apiKey, model string) *Client {
+	return &Client{
+		apiKey:   apiKey,
+		model:    model,
+		endpoint: groqURL,
+		http: &http.Client{
+			Timeout: 15 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+}
 
 type groqMessage struct {
 	Role    string `json:"role"`
@@ -18,8 +47,10 @@ type groqMessage struct {
 }
 
 type groqRequest struct {
-	Model    string        `json:"model"`
-	Messages []groqMessage `json:"messages"`
+	Model               string        `json:"model"`
+	Messages            []groqMessage `json:"messages"`
+	MaxCompletionTokens int           `json:"max_completion_tokens"`
+	ReasoningEffort     string        `json:"reasoning_effort,omitempty"`
 }
 
 type groqChoice struct {
@@ -30,39 +61,22 @@ type groqResponse struct {
 	Choices []groqChoice `json:"choices"`
 }
 
-var httpClient = &http.Client{
-	Timeout: 30 * time.Second,
-}
-
-func buildPrompt(text, mode string) (system string, user string) {
-	switch mode {
-	case "translate":
-		system = "You are a LinkedIn content expert. Convert plain text into corporate LinkedIn buzzword-filled posts. Use phrases like 'synergy', 'value-add', 'thought leader', 'pivot', 'ecosystem'. Make it sound impressive but hollow."
-		user = fmt.Sprintf("Convert this to LinkedInese: %s", text)
-	case "decode":
-		system = "You decode LinkedIn corporate speak into plain, honest English. Strip away all buzzwords and reveal what is actually being said."
-		user = fmt.Sprintf("Decode this LinkedIn post into plain English: %s", text)
-	case "roast":
-		system = "You are a witty critic who roasts LinkedIn posts. Be funny, sharp, and brutally honest about the corporate hollow-speak."
-		user = fmt.Sprintf("Roast this LinkedIn post: %s", text)
-	default:
-		return "", ""
-	}
-	return system, user
-}
-
-func Translate(ctx context.Context, cfg *config.Config, text, mode string) (string, error) {
+func (c *Client) Translate(ctx context.Context, text, mode string) (string, error) {
 	system, user := buildPrompt(text, mode)
 	if system == "" {
 		return "", fmt.Errorf("unknown mode: %s", mode)
 	}
 
 	reqBody := groqRequest{
-		Model: "llama-3.1-8b-instant",
+		Model:               c.model,
+		MaxCompletionTokens: maxOutputTokens,
 		Messages: []groqMessage{
 			{Role: "system", Content: system},
 			{Role: "user", Content: user},
 		},
+	}
+	if c.model == "openai/gpt-oss-20b" || c.model == "openai/gpt-oss-120b" {
+		reqBody.ReasoningEffort = "low"
 	}
 
 	bodyBytes, err := json.Marshal(reqBody)
@@ -72,39 +86,46 @@ func Translate(ctx context.Context, cfg *config.Config, text, mode string) (stri
 
 	httpReq, err := http.NewRequestWithContext(
 		ctx,
-		"POST",
-		"https://api.groq.com/openai/v1/chat/completions",
+		http.MethodPost,
+		c.endpoint,
 		bytes.NewBuffer(bodyBytes),
 	)
 	if err != nil {
 		return "", fmt.Errorf("failed to create request: %w", err)
 	}
 
-	httpReq.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := httpClient.Do(httpReq)
+	resp, err := c.http.Do(httpReq)
 	if err != nil {
 		return "", fmt.Errorf("failed to call Groq API: %w", err)
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		return "", fmt.Errorf("%w (HTTP %d)", ErrUnavailable, resp.StatusCode)
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return "", fmt.Errorf("Groq returned HTTP %d: %w", resp.StatusCode, context.DeadlineExceeded)
+	default:
+		return "", fmt.Errorf("Groq returned HTTP %d", resp.StatusCode)
+	}
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("failed to read Groq response: %w", err)
 	}
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("groq API returned status %d: %s", resp.StatusCode, string(respBytes))
+	if len(respBytes) > maxResponseBytes {
+		return "", errors.New("Groq response exceeded size limit")
 	}
-
 	var groqResp groqResponse
 	if err := json.Unmarshal(respBytes, &groqResp); err != nil {
-		return "", fmt.Errorf("failed to decode Groq response: %w", err)
+		return "", errors.New("Groq returned invalid JSON")
 	}
-
-	if len(groqResp.Choices) == 0 {
-		return "", fmt.Errorf("groq returned no choices")
+	if len(groqResp.Choices) == 0 || strings.TrimSpace(groqResp.Choices[0].Message.Content) == "" {
+		return "", errors.New("Groq returned no translation")
 	}
 
 	return groqResp.Choices[0].Message.Content, nil

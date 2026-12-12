@@ -2,76 +2,83 @@ package rateLimiter
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"net/url"
 	"time"
 
 	"github.com/redis/go-redis/v9"
-
-	"backend/config"
 )
 
-// Limiter holds the Redis client and rate limit settings
+const redisTimeout = 2 * time.Second
+
+// Both counters use the same Redis Cluster hash slot so they can be checked together.
+const keyPrefix = "linkedinese:{translate}:v1:"
+
+// Each counter expires one window after its first admitted request.
+var admitRequest = redis.NewScript(`
+local ip = tonumber(redis.call('GET', KEYS[1]) or '0')
+local global = tonumber(redis.call('GET', KEYS[2]) or '0')
+local retry_ms = 0
+
+if ip >= tonumber(ARGV[1]) then
+  retry_ms = math.max(retry_ms, redis.call('PTTL', KEYS[1]), 1)
+end
+if global >= tonumber(ARGV[2]) then
+  retry_ms = math.max(retry_ms, redis.call('PTTL', KEYS[2]), 1)
+end
+if retry_ms > 0 then
+  return retry_ms
+end
+
+for _, key in ipairs(KEYS) do
+  if redis.call('INCR', key) == 1 then
+    redis.call('PEXPIRE', key, ARGV[3])
+  end
+end
+return 0
+`)
+
 type Limiter struct {
-	client     *redis.Client
-	requests   int
-	windowSecs int
+	client *redis.Client
+	prefix string
+	perIP  int
+	global int
+	window time.Duration
 }
 
-// New creates a new Limiter, connecting to Upstash Redis
-func New(cfg *config.Config) (*Limiter, error) {
-	opts, err := redis.ParseURL(cfg.RedisURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse redis URL: %w", err)
+func New(redisURL string, perIP, global int, window time.Duration) (*Limiter, error) {
+	// A Redis URL can contain credentials, so keep parse errors out of logs.
+	invalidURL := errors.New("UPSTASH_REDIS_URL must be a valid redis:// or rediss:// URL with a host")
+	parsed, err := url.Parse(redisURL)
+	if err != nil || (parsed.Scheme != "redis" && parsed.Scheme != "rediss") || parsed.Hostname() == "" {
+		return nil, invalidURL
 	}
+	opts, err := redis.ParseURL(redisURL)
+	if err != nil {
+		return nil, invalidURL
+	}
+	opts.MaxRetries = -1
+	opts.ContextTimeoutEnabled = true
 
-	client := redis.NewClient(opts)
+	return &Limiter{client: redis.NewClient(opts), prefix: keyPrefix, perIP: perIP, global: global, window: window}, nil
+}
 
-	// Ping Redis to verify the connection works at startup
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// Allow returns zero when it admits a request, or the time until a retry may succeed.
+func (l *Limiter) Allow(ctx context.Context, ip string) (time.Duration, error) {
+	ctx, cancel := context.WithTimeout(ctx, redisTimeout)
 	defer cancel()
 
-	if err := client.Ping(ctx).Err(); err != nil {
-		return nil, fmt.Errorf("failed to connect to redis: %w", err)
-	}
-
-	return &Limiter{
-		client:     client,
-		requests:   cfg.RateLimitRequests,
-		windowSecs: cfg.RateLimitWindowSeconds,
-	}, nil
+	keys := []string{l.prefix + "ip:" + ip, l.prefix + "global"}
+	retryMillis, err := admitRequest.Run(ctx, l.client, keys, l.perIP, l.global, l.window.Milliseconds()).Int64()
+	return time.Duration(retryMillis) * time.Millisecond, err
 }
 
-// Allow returns true if the IP is within the rate limit, false if exceeded
-func (l *Limiter) Allow(ip string) (bool, error) {
-	ctx := context.Background()
-	now := time.Now().UnixMilli()
-	windowStart := now - int64(l.windowSecs)*1000
-	key := fmt.Sprintf("ratelimit:%s", ip)
+func (l *Limiter) Ping(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, redisTimeout)
+	defer cancel()
+	return l.client.Ping(ctx).Err()
+}
 
-	// Pipeline batches multiple Redis commands into one round trip
-	pipe := l.client.Pipeline()
-
-	// Remove timestamps outside the current window
-	pipe.ZRemRangeByScore(ctx, key, "0", fmt.Sprintf("%d", windowStart))
-
-	// Add the current request timestamp
-	pipe.ZAdd(ctx, key, redis.Z{
-		Score:  float64(now),
-		Member: now,
-	})
-
-	// Count requests in the current window
-	countCmd := pipe.ZCard(ctx, key)
-
-	// Set the key to expire after the window
-	// so Redis doesn't store data forever
-	pipe.Expire(ctx, key, time.Duration(l.windowSecs)*time.Second)
-
-	// Execute all commands at once
-	if _, err := pipe.Exec(ctx); err != nil {
-		return false, fmt.Errorf("redis pipeline failed: %w", err)
-	}
-
-	count := countCmd.Val()
-	return count <= int64(l.requests), nil
+func (l *Limiter) Close() error {
+	return l.client.Close()
 }

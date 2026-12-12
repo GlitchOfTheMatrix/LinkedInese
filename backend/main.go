@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
-	"log"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -12,65 +14,54 @@ import (
 	"github.com/joho/godotenv"
 
 	"backend/config"
-	"backend/handlers"
 	"backend/rateLimiter"
+	"backend/service"
 )
 
-func corsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-
-		next.ServeHTTP(w, r)
-	})
+func main() {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
+		slog.Error("server stopped with an error", "error", err)
+		os.Exit(1)
+	}
 }
 
-func main() {
-	if err := godotenv.Load(); err != nil {
-		log.Println("No .env file found, reading env vars from system")
+func run(ctx context.Context) error {
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.New("could not load .env")
 	}
-
-	cfg := config.Load()
-
-	limiter, err := rateLimiter.New(cfg)
+	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("Failed to connect to Redis: %v", err)
+		return err
+	}
+	limiter, err := rateLimiter.New(cfg.RedisURL, cfg.RateLimitRequests, cfg.GlobalRateLimit, cfg.RateLimitWindow)
+	if err != nil {
+		return err
+	}
+	defer limiter.Close()
+	groq := service.NewClient(cfg.APIKey, cfg.GroqModel)
+	server := newServer(cfg, groq, limiter)
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.ListenAndServe() }()
+	slog.Info("starting HTTP server", "port", cfg.Port)
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+		slog.Info("shutting down HTTP server")
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /translate", handlers.NewTranslateHandler(cfg, limiter))
-	mux.HandleFunc("GET /health", handlers.HealthHandler)
-
-	server := &http.Server{
-		Addr:    ":" + cfg.Port,
-		Handler: corsMiddleware(mux),
-	}
-
-	go func() {
-		log.Printf("Server starting on port %s", cfg.Port)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("Server error: %v", err)
-		}
-	}()
-
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-
-	log.Println("Shutting down server...")
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	if err := server.Shutdown(ctx); err != nil {
-		log.Fatalf("Forced shutdown: %v", err)
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		_ = server.Close()
+		return fmt.Errorf("HTTP server shutdown: %w", err)
 	}
-
-	log.Println("Server stopped")
+	if err := <-serveErr; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
